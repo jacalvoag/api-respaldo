@@ -89,5 +89,53 @@ fun Routing.speciesRoutes(speciesService: SpeciesService) {
                 call.respond(HttpStatusCode.NotFound, e.message ?: "Especie no existe")
             }
         }
+
+        get("/project/{projectId}/unique") {
+            val projectId = call.parameters["projectId"]?.toIntOrNull()
+            if (projectId == null) {
+                call.respond(HttpStatusCode.BadRequest, "El projectId debe ser un número")
+                return@get
+            }
+
+            try {
+                speciesService.initializeUniqueSpeciesSet(projectId)
+                val uniqueNames = speciesService.getAllUniqueSpeciesNames(projectId)
+                val count = speciesService.getUniqueSpeciesCount(projectId)
+
+                call.respond(HttpStatusCode.OK, mapOf(
+                    "projectId" to projectId,
+                    "uniqueSpecies" to uniqueNames,
+                    "count" to count
+                ))
+            } catch (e: Exception) {
+                call.respond(
+                    HttpStatusCode.InternalServerError,
+                    mapOf("error" to "Error: ${e.message}")
+                )
+            }
+        }
+
+        get("/compare") {
+            val project1 = call.request.queryParameters["project1"]?.toIntOrNull()
+            val project2 = call.request.queryParameters["project2"]?.toIntOrNull()
+
+            if (project1 == null || project2 == null) {
+                call.respond(HttpStatusCode.BadRequest, "Ambos project1 y project2 son requeridos")
+                return@get
+            }
+
+            try {
+                speciesService.initializeUniqueSpeciesSet(project1)
+                speciesService.initializeUniqueSpeciesSet(project2)
+
+                val comparison = speciesService.compareProjectsSpecies(project1, project2)
+                call.respond(HttpStatusCode.OK, comparison)
+            } catch (e: Exception) {
+                call.respond(
+                    HttpStatusCode.InternalServerError,
+                    mapOf("error" to "Error en comparación: ${e.message}")
+                )
+            }
+        }
     }
 }

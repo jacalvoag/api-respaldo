@@ -1,17 +1,97 @@
 package com.sylvara.application.services
 
-import com.sylvara.domain.models.BiodiversityIndices
-import com.sylvara.domain.models.StudyZone
-import com.sylvara.domain.models.StudyZoneDetails
+import com.sylvara.domain.models.*
 import com.sylvara.domain.ports.SpeciesZoneRepository
 import com.sylvara.domain.ports.StudyZoneRepository
 import io.ktor.server.plugins.*
 import kotlin.math.ln
+import kotlin.math.max
 
 class StudyZoneService(
     private val studyZoneRepository: StudyZoneRepository,
     private val speciesZoneRepository: SpeciesZoneRepository
 ) {
+
+    private val biodiversityCache = mutableMapOf<Int, Pair<BiodiversityIndices, Long>>()
+    private val cacheExpirationMs = 300_000L
+    private var cacheHits = 0
+    private var cacheMisses = 0
+
+    suspend fun getStudyZoneDetailsWithCache(zoneId: Int): StudyZoneDetails {
+        val zone = studyZoneRepository.findById(zoneId)
+            ?: throw NotFoundException("Zona de estudio con ID $zoneId no encontrada")
+
+        val cachedData = biodiversityCache[zoneId]
+        val currentTime = System.currentTimeMillis()
+
+        val indices = if (cachedData != null && (currentTime - cachedData.second) < cacheExpirationMs) {
+            cacheHits++
+            cachedData.first
+        } else {
+            cacheMisses++
+            val calculated = calculateBiodiversityIndices(zoneId)
+            biodiversityCache[zoneId] = Pair(calculated, currentTime)
+            calculated
+        }
+
+        return StudyZoneDetails(
+            studyZoneId = zone.studyZoneId,
+            projectId = zone.projectId,
+            studyZoneName = zone.studyZoneName,
+            studyZoneDescription = zone.studyZoneDescription,
+            squareArea = zone.squareArea,
+            createdAt = zone.createdAt,
+            biodiversityIndices = indices
+        )
+    }
+
+    fun invalidateCache(zoneId: Int) {
+        biodiversityCache.remove(zoneId)
+    }
+
+    fun invalidateProjectCache(projectId: Int, zones: List<StudyZone>) {
+        zones.forEach { zone ->
+            biodiversityCache.remove(zone.studyZoneId)
+        }
+    }
+
+    fun getCacheStats(): Map<String, Any> {
+        val currentTime = System.currentTimeMillis()
+        val validEntries = biodiversityCache.count { (_, data) ->
+            (currentTime - data.second) < cacheExpirationMs
+        }
+
+        val totalRequests = cacheHits + cacheMisses
+        val hitRate = if (totalRequests > 0) {
+            (cacheHits.toDouble() / totalRequests) * 100
+        } else 0.0
+
+        return mapOf(
+            "totalCachedZones" to biodiversityCache.size,
+            "validEntries" to validEntries,
+            "expiredEntries" to (biodiversityCache.size - validEntries),
+            "cacheHits" to cacheHits,
+            "cacheMisses" to cacheMisses,
+            "hitRate" to "%.2f%%".format(hitRate),
+            "expirationTimeMs" to cacheExpirationMs
+        )
+    }
+
+    fun getCachedZones(): Map<Int, BiodiversityIndices> {
+        val currentTime = System.currentTimeMillis()
+        return biodiversityCache
+            .filter { (_, data) -> (currentTime - data.second) < cacheExpirationMs }
+            .mapValues { it.value.first }
+    }
+
+    fun clearCache() {
+        biodiversityCache.clear()
+    }
+
+    fun resetCacheStats() {
+        cacheHits = 0
+        cacheMisses = 0
+    }
 
     suspend fun createStudyZone(studyZone: StudyZone): StudyZone {
         if (studyZone.studyZoneName.isBlank()) {
@@ -52,7 +132,6 @@ class StudyZoneService(
         studyZoneRepository.delete(id)
     }
 
-    // NUEVO: Obtener detalles de la zona con índices de biodiversidad
     suspend fun getStudyZoneDetails(zoneId: Int): StudyZoneDetails {
         val zone = studyZoneRepository.findById(zoneId)
             ?: throw NotFoundException("Zona de estudio con ID $zoneId no encontrada")
@@ -70,7 +149,120 @@ class StudyZoneService(
         )
     }
 
-    // NUEVO: Calcular índices de biodiversidad
+    suspend fun buildProjectHierarchyTree(
+        projectId: Int,
+        projectName: String,
+        speciesRepository: com.sylvara.domain.ports.SpeciesRepository
+    ): ProjectHierarchy {
+        val projectNode = HierarchyNode(
+            id = projectId,
+            name = projectName,
+            type = NodeType.PROJECT
+        )
+
+        val zones = studyZoneRepository.findByProjectId(projectId)
+
+        zones.forEach { zone ->
+            val zoneNode = HierarchyNode(
+                id = zone.studyZoneId,
+                name = zone.studyZoneName,
+                type = NodeType.STUDY_ZONE,
+                metadata = mapOf(
+                    "area" to zone.squareArea.toString(),
+                    "description" to (zone.studyZoneDescription ?: "")
+                )
+            )
+
+            val speciesZones = speciesZoneRepository.findByStudyZoneId(zone.studyZoneId)
+
+            speciesZones.forEach { sz ->
+                val species = speciesRepository.findById(sz.speciesId)
+                if (species != null) {
+                    val speciesNode = HierarchyNode(
+                        id = species.speciesId,
+                        name = species.speciesName,
+                        type = NodeType.SPECIES,
+                        metadata = mapOf(
+                            "individualCount" to (sz.individualCount?.toString() ?: "0"),
+                            "samplingUnit" to (sz.samplingUnit ?: ""),
+                            "heightStratum" to (sz.heightStratum ?: "")
+                        )
+                    )
+                    zoneNode.children.add(speciesNode)
+                }
+            }
+
+            projectNode.children.add(zoneNode)
+        }
+
+        val totalNodes = countNodes(projectNode)
+        val maxDepth = calculateMaxDepth(projectNode)
+
+        return ProjectHierarchy(
+            root = projectNode,
+            totalNodes = totalNodes,
+            maxDepth = maxDepth
+        )
+    }
+
+    private fun countNodes(node: HierarchyNode): Int {
+        var count = 1
+        node.children.forEach { child ->
+            count += countNodes(child)
+        }
+        return count
+    }
+
+    private fun calculateMaxDepth(node: HierarchyNode, currentDepth: Int = 0): Int {
+        if (node.children.isEmpty()) {
+            return currentDepth
+        }
+        return node.children.maxOf { calculateMaxDepth(it, currentDepth + 1) }
+    }
+
+    fun searchInHierarchy(root: HierarchyNode, searchTerm: String): List<HierarchyNode> {
+        val results = mutableListOf<HierarchyNode>()
+
+        if (root.name.contains(searchTerm, ignoreCase = true)) {
+            results.add(root)
+        }
+
+        root.children.forEach { child ->
+            results.addAll(searchInHierarchy(child, searchTerm))
+        }
+
+        return results
+    }
+
+    fun getNodesByType(root: HierarchyNode, type: NodeType): List<HierarchyNode> {
+        val results = mutableListOf<HierarchyNode>()
+
+        if (root.type == type) {
+            results.add(root)
+        }
+
+        root.children.forEach { child ->
+            results.addAll(getNodesByType(child, type))
+        }
+
+        return results
+    }
+
+    fun getPathToNode(root: HierarchyNode, targetId: Int, targetType: NodeType): List<HierarchyNode>? {
+        if (root.id == targetId && root.type == targetType) {
+            return listOf(root)
+        }
+
+        for (child in root.children) {
+            val path = getPathToNode(child, targetId, targetType)
+            if (path != null) {
+                return listOf(root) + path
+            }
+        }
+
+        return null
+    }
+
     private suspend fun calculateBiodiversityIndices(zoneId: Int): BiodiversityIndices {
         val speciesInZone = speciesZoneRepository.findByStudyZoneId(zoneId)
 
@@ -83,7 +275,6 @@ class StudyZoneService(
             )
         }
 
-        // Obtener conteos de individuos por especie
         val individualCounts = speciesInZone.mapNotNull { it.individualCount }
         if (individualCounts.isEmpty()) {
             return BiodiversityIndices(null, null, null, null)
@@ -92,18 +283,13 @@ class StudyZoneService(
         val totalIndividuals = individualCounts.sum().toDouble()
         val numberOfSpecies = speciesInZone.size.toDouble()
 
-        // Índice de Shannon-Wiener (H')
         val shannonWiener = calculateShannonWiener(individualCounts, totalIndividuals)
-
-        // Índice de Simpson (D)
         val simpson = calculateSimpson(individualCounts, totalIndividuals)
 
-        // Índice de Margalef (DMg)
         val margalef = if (totalIndividuals > 1) {
             (numberOfSpecies - 1) / ln(totalIndividuals)
         } else null
 
-        // Índice de Pielou (J')
         val pielou = if (numberOfSpecies > 1 && shannonWiener != null) {
             shannonWiener / ln(numberOfSpecies)
         } else null

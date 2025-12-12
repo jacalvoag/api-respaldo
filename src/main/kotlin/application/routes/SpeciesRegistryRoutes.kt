@@ -113,5 +113,47 @@ fun Routing.speciesRegistryRoutes(speciesService: SpeciesService) {
                 )
             }
         }
+
+        get("/{speciesId}/history") {
+            val zoneId = call.parameters["zoneId"]?.toIntOrNull()
+            val speciesId = call.parameters["speciesId"]?.toIntOrNull()
+
+            if (zoneId == null || speciesId == null) {
+                call.respond(HttpStatusCode.BadRequest, "IDs inválidos")
+                return@get
+            }
+
+            try {
+                val history = speciesService.getVersionHistory(speciesId)
+                call.respond(HttpStatusCode.OK, history)
+            } catch (e: Exception) {
+                call.respond(
+                    HttpStatusCode.InternalServerError,
+                    mapOf("error" to "Error al obtener historial: ${e.message}")
+                )
+            }
+        }
+
+        post("/{speciesId}/undo") {
+            val zoneId = call.parameters["zoneId"]?.toIntOrNull()
+            val speciesId = call.parameters["speciesId"]?.toIntOrNull()
+
+            if (zoneId == null || speciesId == null) {
+                call.respond(HttpStatusCode.BadRequest, "IDs inválidos")
+                return@post
+            }
+
+            try {
+                val restored = speciesService.undoLastChange(speciesId)
+                call.respond(HttpStatusCode.OK, restored)
+            } catch (e: NotFoundException) {
+                call.respond(HttpStatusCode.NotFound, mapOf("error" to e.message))
+            } catch (e: Exception) {
+                call.respond(
+                    HttpStatusCode.InternalServerError,
+                    mapOf("error" to "Error al deshacer: ${e.message}")
+                )
+            }
+        }
     }
 }

@@ -1,6 +1,7 @@
 package com.sylvara.application.routes
 
 import com.sylvara.application.services.ProjectService
+import com.sylvara.application.services.SpeciesService
 import com.sylvara.application.services.StudyZoneService
 import com.sylvara.domain.models.StudyZone
 import io.ktor.http.*
@@ -19,11 +20,11 @@ data class UpdateProjectBasicInfoRequest(
 
 fun Routing.projectDetailsRoutes(
     projectService: ProjectService,
-    studyZoneService: StudyZoneService
+    studyZoneService: StudyZoneService,
+    speciesService: SpeciesService
 ) {
     route("/project-details/{projectId}") {
 
-        // GET 1: Obtener datos del proyecto (Nombre, descripción, estatus)
         get {
             val projectId = call.parameters["projectId"]?.toIntOrNull()
             if (projectId == null) {
@@ -44,7 +45,6 @@ fun Routing.projectDetailsRoutes(
             }
         }
 
-        // GET 2: Obtener datos de las zonas de estudio (Nombre y extensión)
         get("/study-zones") {
             val projectId = call.parameters["projectId"]?.toIntOrNull()
             if (projectId == null) {
@@ -63,7 +63,6 @@ fun Routing.projectDetailsRoutes(
             }
         }
 
-        // POST: Crear zona de estudio
         post("/study-zones") {
             val projectId = call.parameters["projectId"]?.toIntOrNull()
             if (projectId == null) {
@@ -74,7 +73,6 @@ fun Routing.projectDetailsRoutes(
             try {
                 val studyZoneParams = call.receive<StudyZone>()
 
-                // Validar que el projectId de la zona coincida con el de la URL
                 if (studyZoneParams.projectId != projectId) {
                     call.respond(
                         HttpStatusCode.BadRequest,
@@ -95,7 +93,6 @@ fun Routing.projectDetailsRoutes(
             }
         }
 
-        // PUT: Actualizar proyecto (Nombre y descripción)
         put {
             val projectId = call.parameters["projectId"]?.toIntOrNull()
             if (projectId == null) {
@@ -123,7 +120,6 @@ fun Routing.projectDetailsRoutes(
             }
         }
 
-        // DELETE: Eliminar zona de estudio
         delete("/study-zones/{zoneId}") {
             val projectId = call.parameters["projectId"]?.toIntOrNull()
             val zoneId = call.parameters["zoneId"]?.toIntOrNull()
@@ -134,7 +130,6 @@ fun Routing.projectDetailsRoutes(
             }
 
             try {
-                // Verificar que la zona pertenece al proyecto
                 val zone = studyZoneService.getStudyZoneById(zoneId)
                 if (zone.projectId != projectId) {
                     call.respond(
@@ -152,6 +147,59 @@ fun Routing.projectDetailsRoutes(
                 call.respond(
                     HttpStatusCode.InternalServerError,
                     mapOf("error" to "Error al eliminar: ${e.message}")
+                )
+            }
+        }
+
+        get("/hierarchy") {
+            val projectId = call.parameters["projectId"]?.toIntOrNull()
+            if (projectId == null) {
+                call.respond(HttpStatusCode.BadRequest, "El projectId debe ser un número")
+                return@get
+            }
+
+            try {
+                val project = projectService.getProjectById(projectId)
+                val hierarchy = studyZoneService.buildProjectHierarchyTree(
+                    projectId,
+                    project.projectName,
+                    speciesService.getSpeciesRepository()
+                )
+                call.respond(HttpStatusCode.OK, hierarchy)
+            } catch (e: Exception) {
+                call.respond(
+                    HttpStatusCode.InternalServerError,
+                    mapOf("error" to "Error al construir jerarquía: ${e.message}")
+                )
+            }
+        }
+
+        get("/hierarchy/search") {
+            val projectId = call.parameters["projectId"]?.toIntOrNull()
+            val searchTerm = call.request.queryParameters["q"]
+
+            if (projectId == null || searchTerm == null) {
+                call.respond(HttpStatusCode.BadRequest, "projectId y 'q' son requeridos")
+                return@get
+            }
+
+            try {
+                val project = projectService.getProjectById(projectId)
+                val hierarchy = studyZoneService.buildProjectHierarchyTree(
+                    projectId,
+                    project.projectName,
+                    speciesService.getSpeciesRepository()
+                )
+
+                val results = studyZoneService.searchInHierarchy(hierarchy.root, searchTerm)
+                call.respond(HttpStatusCode.OK, mapOf(
+                    "results" to results,
+                    "count" to results.size
+                ))
+            } catch (e: Exception) {
+                call.respond(
+                    HttpStatusCode.InternalServerError,
+                    mapOf("error" to "Error en búsqueda: ${e.message}")
                 )
             }
         }
